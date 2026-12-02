@@ -1,16 +1,6 @@
 package com.annetv.app;
 
-import android.annotation.SuppressLint;
 import android.content.Context;
-import android.net.Uri;
-import android.webkit.RenderProcessGoneDetail;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceError;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-import android.widget.Toast;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -18,6 +8,8 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -30,14 +22,16 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
-import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.ui.PlayerView;
@@ -51,9 +45,9 @@ import java.util.Map;
 public final class MainActivity extends AppCompatActivity {
     private static final String PREFS = "anne_tv";
     private static final String KEY_LAST_ID = "last_channel_id";
+    static final String NOW_DIAGNOSTICS = "now_diagnostics";
+    private static final String NOW_TAG = "AnneTVNow";
     private static final long ADMIN_HOLD_MS = 4000L;
-    private static final String NOW_PRIMARY_PAGE = "https://canlitv.com/now-tv-canli-yayin";
-    private static final long NOW_PAGE_TIMEOUT_MS = 30000L;
     private static final String DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 9; SmartTV) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -65,6 +59,9 @@ public final class MainActivity extends AppCompatActivity {
     private FrameLayout root;
     private PlayerView playerView;
     private ExoPlayer player;
+    private TrackSelectionParameters normalTrackParameters;
+    private long nowReadySince;
+    private boolean nowAccessDenied;
     private LinearLayout banner;
     private TextView bannerNumber;
     private TextView bannerName;
@@ -73,10 +70,6 @@ public final class MainActivity extends AppCompatActivity {
     private LinearLayout channelRows;
     private TextView centerMessage;
     private UpdateChecker updateChecker;
-    private WebView nowWeb;
-    private View nowFullscreen;
-    private WebChromeClient.CustomViewCallback nowFullscreenCallback;
-    private boolean resumeNowWeb;
 
     private int currentIndex = 0;
     private int currentStreamIndex = 0;
@@ -89,10 +82,6 @@ public final class MainActivity extends AppCompatActivity {
     private final Runnable commitDigits = this::switchFromDigits;
     private final Runnable reconnectRunnable = this::restartCurrent;
     private final Runnable nowBufferTimeout = this::recoverNowIfBuffering;
-    private final Runnable nowPageTimeout = () -> {
-        WebView web = nowWeb;
-        if (web != null) recoverFromNowWebError(web);
-    };
     private final Runnable openAdminRunnable = () -> {
         adminLongPressTriggered = true;
         handler.removeCallbacks(commitDigits);
@@ -192,18 +181,23 @@ public final class MainActivity extends AppCompatActivity {
 
     private void buildPlayer() {
         player = new ExoPlayer.Builder(this).build();
+        normalTrackParameters = player.getTrackSelectionParameters();
         playerView.setPlayer(player);
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 handler.removeCallbacks(nowBufferTimeout);
-                if (nowWeb != null) return;
                 if (isNowChannel() && state == Player.STATE_ENDED) {
+                    recordNowIssue("STATE_ENDED");
                     if (!hostPaused) scheduleReconnect();
                     return;
                 }
                 if (state == Player.STATE_READY && player.getPlayWhenReady()) {
-                    if (isNowChannel()) handler.removeCallbacks(reconnectRunnable);
-                    reconnectAttempt = 0;
+                    if (isNowChannel()) {
+                        handler.removeCallbacks(reconnectRunnable);
+                        nowReadySince = SystemClock.elapsedRealtime();
+                    } else {
+                        reconnectAttempt = 0;
+                    }
                     hideCenterMessage();
                     if (!channels.isEmpty()) showBanner(channels.get(currentIndex), getString(R.string.live));
                 } else if (state == Player.STATE_BUFFERING) {
@@ -212,9 +206,26 @@ public final class MainActivity extends AppCompatActivity {
                 }
             }
 
+            @Override public void onVideoSizeChanged(@NonNull VideoSize size) {
+                if (isNowChannel() && size.width > 0 && size.height > 0) {
+                    getSharedPreferences(NOW_DIAGNOSTICS, Context.MODE_PRIVATE).edit()
+                            .putString("video_size", size.width + " × " + size.height).apply();
+                }
+            }
+
             @Override public void onPlayerError(@NonNull PlaybackException error) {
                 handler.removeCallbacks(nowBufferTimeout);
-                if (nowWeb == null && (!isNowChannel() || !hostPaused)) tryFallbackOrReconnect();
+                if (isNowChannel()) {
+                    int http = nowHttpStatus(error);
+                    recordNowIssue(error.getErrorCodeName() + (http > 0 ? " / HTTP " + http : ""));
+                    if (http == 401 || http == 403) {
+                        nowAccessDenied = true;
+                        handler.removeCallbacks(reconnectRunnable);
+                        showCenterMessage("NOW: erişim reddedildi (HTTP " + http + ")");
+                        return;
+                    }
+                }
+                if (!isNowChannel() || !hostPaused) tryFallbackOrReconnect();
             }
         });
     }
@@ -244,7 +255,6 @@ public final class MainActivity extends AppCompatActivity {
                 || !previous.referer.equals(channels.get(found).referer)
                 || !previous.origin.equals(channels.get(found).origin)
                 || !previous.userAgent.equals(channels.get(found).userAgent));
-        if (isNowChannel() && (nowWeb != null || resumeNowWeb) && found >= 0) return;
         if (player.getCurrentMediaItem() == null || found < 0 || sourceChanged) playCurrent();
     }
 
@@ -286,192 +296,51 @@ public final class MainActivity extends AppCompatActivity {
             });
             channelRows.addView(row, new LinearLayout.LayoutParams(-1, dp(56)));
         }
-        if (indexById("now") >= 0) {
-            TextView webRow = new TextView(this);
-            webRow.setText(R.string.now_web_source);
-            webRow.setTextColor(Color.WHITE);
-            webRow.setTextSize(20);
-            webRow.setGravity(Gravity.CENTER_VERTICAL);
-            webRow.setPadding(dp(14), dp(10), dp(14), dp(10));
-            webRow.setFocusable(true);
-            webRow.setClickable(true);
-            webRow.setOnFocusChangeListener((v, focused) -> {
-                webRow.setBackgroundColor(focused ? Color.WHITE : Color.TRANSPARENT);
-                webRow.setTextColor(focused ? Color.BLACK : Color.WHITE);
-            });
-            webRow.setOnClickListener(v -> {
-                int index = indexById("now");
-                if (index < 0) return;
-                currentIndex = index;
-                hidePanel();
-                handler.removeCallbacks(reconnectRunnable);
-                handler.removeCallbacks(nowBufferTimeout);
-                remember(channels.get(index));
-                currentStreamIndex = 0;
-                reconnectAttempt = 0;
-                resumeNowWeb = false;
-                closeNowWeb();
-                playerView.setVisibility(View.VISIBLE);
-                playCurrentStream(false);
-            });
-            channelRows.addView(webRow, new LinearLayout.LayoutParams(-1, dp(64)));
-        }
     }
 
     private boolean isNowChannel() {
         return !channels.isEmpty() && "now".equals(channels.get(currentIndex).id);
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private boolean openNowWeb() {
-        if (!isNowChannel() || hostPaused) return false;
-        if (nowWeb != null) return true;
-        handler.removeCallbacks(reconnectRunnable);
-        handler.removeCallbacks(nowBufferTimeout);
-        try {
-            WebView web = new WebView(this);
-            nowWeb = web;
-            web.setBackgroundColor(Color.BLACK);
-            web.getSettings().setJavaScriptEnabled(true);
-            web.getSettings().setDomStorageEnabled(true);
-            web.getSettings().setMediaPlaybackRequiresUserGesture(false);
-            web.getSettings().setAllowFileAccess(false);
-            web.getSettings().setAllowContentAccess(false);
-            web.getSettings().setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-            web.setFocusable(true);
-            web.setFocusableInTouchMode(true);
-            web.setWebViewClient(new WebViewClient() {
-                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                    if (!request.isForMainFrame()) return false;
-                    return !isAllowedNowPage(request.getUrl());
-                }
-                @SuppressWarnings("deprecation")
-                @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                    return !isAllowedNowPage(Uri.parse(url));
-                }
-                @RequiresApi(26)
-                @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                    if (view == nowWeb) {
-                        closeNowWeb();
-                        if (!hostPaused && isNowChannel()) scheduleReconnect();
-                    } else {
-                        view.destroy();
-                    }
-                    return true;
-                }
-                @Override public void onPageFinished(WebView view, String url) {
-                    if (view == nowWeb && isNowChannel() && isAllowedNowPage(Uri.parse(url))) {
-                        handler.removeCallbacks(nowPageTimeout);
-                        hideCenterMessage();
-                        showBanner(channels.get(currentIndex), getString(R.string.now_web_status));
-                    }
-                }
-                @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                    if (request.isForMainFrame()) recoverFromNowWebError(view);
-                }
-                @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse error) {
-                    if (request.isForMainFrame()) recoverFromNowWebError(view);
-                }
-            });
-            web.setWebChromeClient(new WebChromeClient() {
-                @Override public void onShowCustomView(View view, CustomViewCallback callback) {
-                    if (nowWeb != web || nowFullscreen != null) {
-                        callback.onCustomViewHidden();
-                        return;
-                    }
-                    nowFullscreen = view;
-                    nowFullscreenCallback = callback;
-                    root.addView(view, 2, new FrameLayout.LayoutParams(-1, -1));
-                    web.setVisibility(View.GONE);
-                    view.setFocusableInTouchMode(true);
-                    view.requestFocus();
-                }
-                @Override public void onHideCustomView() {
-                    if (nowWeb == web) closeNowFullscreen();
-                }
-            });
-            root.addView(web, 1, new FrameLayout.LayoutParams(-1, -1));
-            player.stop();
-            player.clearMediaItems();
-            playerView.setVisibility(View.INVISIBLE);
-            showCenterMessage(getString(R.string.now_web_loading));
-            handler.removeCallbacks(nowPageTimeout);
-            handler.postDelayed(nowPageTimeout, NOW_PAGE_TIMEOUT_MS);
-            web.loadUrl(NOW_PRIMARY_PAGE);
-            web.requestFocus();
-            Toast.makeText(this, R.string.now_web_controls, Toast.LENGTH_LONG).show();
-            return true;
-        } catch (RuntimeException error) {
-            closeNowWeb();
-            Toast.makeText(this, R.string.now_web_unavailable, Toast.LENGTH_LONG).show();
-            return false;
+    private void recordNowIssue(String issue) {
+        Log.w(NOW_TAG, issue);
+        getSharedPreferences(NOW_DIAGNOSTICS, Context.MODE_PRIVATE).edit()
+                .putString("last_issue", issue)
+                .putLong("last_issue_time", System.currentTimeMillis()).apply();
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private int nowHttpStatus(PlaybackException error) {
+        Throwable cause = error;
+        for (int i = 0; cause != null && i < 10; i++, cause = cause.getCause()) {
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                return ((HttpDataSource.InvalidResponseCodeException) cause).responseCode;
+            }
         }
-    }
-
-    private boolean isAllowedNowPage(Uri uri) {
-        return "https".equalsIgnoreCase(uri.getScheme())
-                && ("www.canlitv.com".equalsIgnoreCase(uri.getHost())
-                || "canlitv.com".equalsIgnoreCase(uri.getHost()));
-    }
-
-    private void recoverFromNowWebError(WebView view) {
-        handler.post(() -> {
-            if (view != nowWeb || !isNowChannel() || hostPaused) return;
-            closeNowWeb();
-            Toast.makeText(this, R.string.now_web_unavailable, Toast.LENGTH_LONG).show();
-            scheduleReconnect();
-        });
-    }
-
-    private void closeNowFullscreen() {
-        View fullscreen = nowFullscreen;
-        WebChromeClient.CustomViewCallback callback = nowFullscreenCallback;
-        nowFullscreen = null;
-        nowFullscreenCallback = null;
-        if (fullscreen != null) root.removeView(fullscreen);
-        if (nowWeb != null) {
-            nowWeb.setVisibility(View.VISIBLE);
-            nowWeb.requestFocus();
-        }
-        if (callback != null) callback.onCustomViewHidden();
-    }
-
-    private void closeNowWeb() {
-        handler.removeCallbacks(nowPageTimeout);
-        WebView web = nowWeb;
-        if (web == null) return;
-        closeNowFullscreen();
-        nowWeb = null;
-        root.removeView(web);
-        try {
-            web.stopLoading();
-            web.onPause();
-        } catch (RuntimeException ignored) {
-            // The renderer may already be gone.
-        }
-        web.destroy();
-        playerView.setVisibility(View.VISIBLE);
+        return -1;
     }
 
     private void recoverNowIfBuffering() {
-        if (hostPaused || nowWeb != null || !isNowChannel() || player == null
+        if (hostPaused || !isNowChannel() || player == null
                 || player.getPlaybackState() != Player.STATE_BUFFERING) return;
+        recordNowIssue("BUFFER_TIMEOUT_35S");
         scheduleReconnect();
     }
 
     private void playCurrent() {
-        closeNowWeb();
-        resumeNowWeb = false;
         handler.removeCallbacks(nowBufferTimeout);
         if (channels.isEmpty()) return;
         Channel c = channels.get(currentIndex);
         remember(c);
         handler.removeCallbacks(reconnectRunnable);
         reconnectAttempt = 0;
+        nowReadySince = 0;
+        nowAccessDenied = false;
         currentStreamIndex = 0;
+        player.setTrackSelectionParameters(isNowChannel()
+                ? normalTrackParameters.buildUpon().setMaxVideoSize(1280, 720).build()
+                : normalTrackParameters);
         showBanner(c, getString(R.string.loading));
-
-        if (isNowChannel() && !hostPaused && openNowWeb()) return;
 
         if (!c.hasStreams()) {
             player.stop();
@@ -537,7 +406,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void restartCurrent() {
-        if (channels.isEmpty() || (isNowChannel() && hostPaused) || nowWeb != null) return;
+        if (channels.isEmpty() || (isNowChannel() && (hostPaused || nowAccessDenied))) return;
         Channel c = channels.get(currentIndex);
         if (!c.hasStreams()) return;
         currentStreamIndex = 0;
@@ -546,6 +415,13 @@ public final class MainActivity extends AppCompatActivity {
 
     private void scheduleReconnect() {
         handler.removeCallbacks(reconnectRunnable);
+        if (isNowChannel()) {
+            if (hostPaused || nowAccessDenied) return;
+            if (nowReadySince > 0 && SystemClock.elapsedRealtime() - nowReadySince >= 60000L) {
+                reconnectAttempt = 0;
+            }
+            nowReadySince = 0;
+        }
         long[] delays = {1000, 2000, 4000, 8000, 15000};
         long delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
         reconnectAttempt++;
@@ -584,9 +460,7 @@ public final class MainActivity extends AppCompatActivity {
     private void hidePanel() {
         panelVisible = false;
         channelPanel.setVisibility(View.GONE);
-        if (nowFullscreen != null) nowFullscreen.requestFocus();
-        else if (nowWeb != null) nowWeb.requestFocus();
-        else root.requestFocus();
+        root.requestFocus();
     }
 
     private void appendDigit(int digit) {
@@ -662,17 +536,6 @@ public final class MainActivity extends AppCompatActivity {
             return super.dispatchKeyEvent(event);
         }
 
-        if (nowWeb != null) {
-            if (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_MENU) {
-                if (nowFullscreen != null) closeNowFullscreen();
-                showPanel();
-                return true;
-            }
-            if (k == KeyEvent.KEYCODE_CHANNEL_UP) { next(1); return true; }
-            if (k == KeyEvent.KEYCODE_CHANNEL_DOWN) { next(-1); return true; }
-            if (k < KeyEvent.KEYCODE_1 || k > KeyEvent.KEYCODE_9) return super.dispatchKeyEvent(event);
-        }
-
         if (k == KeyEvent.KEYCODE_CHANNEL_UP || k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_RIGHT) {
             next(1); return true;
         }
@@ -693,15 +556,9 @@ public final class MainActivity extends AppCompatActivity {
         hideSystemUi();
         if (updateChecker != null) updateChecker.onHostResume();
         hostPaused = false;
-        if (isNowChannel() && (resumeNowWeb || (nowWeb == null && player.getCurrentMediaItem() == null))) {
-            resumeNowWeb = false;
-            if (openNowWeb()) return;
-            restartCurrent();
-            return;
-        }
         if (player != null && player.getCurrentMediaItem() != null) {
             player.play();
-            if (isNowChannel()) {
+            if (isNowChannel() && !nowAccessDenied) {
                 int state = player.getPlaybackState();
                 if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) scheduleReconnect();
                 else if (state == Player.STATE_BUFFERING) {
@@ -718,14 +575,11 @@ public final class MainActivity extends AppCompatActivity {
         handler.removeCallbacks(openAdminRunnable);
         handler.removeCallbacks(nowBufferTimeout);
         if (isNowChannel()) handler.removeCallbacks(reconnectRunnable);
-        resumeNowWeb = nowWeb != null;
-        closeNowWeb();
         if (player != null) player.pause();
     }
 
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
-        closeNowWeb();
         if (player != null) player.release();
         super.onDestroy();
     }
