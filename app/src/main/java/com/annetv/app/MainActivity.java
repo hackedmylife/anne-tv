@@ -3,6 +3,7 @@ package com.annetv.app;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.net.Uri;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -29,6 +30,7 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
+import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
@@ -196,6 +198,7 @@ public final class MainActivity extends AppCompatActivity {
                     return;
                 }
                 if (state == Player.STATE_READY && player.getPlayWhenReady()) {
+                    if (isNowChannel()) handler.removeCallbacks(reconnectRunnable);
                     reconnectAttempt = 0;
                     hideCenterMessage();
                     if (!channels.isEmpty()) showBanner(channels.get(currentIndex), getString(R.string.live));
@@ -334,10 +337,21 @@ public final class MainActivity extends AppCompatActivity {
             web.setWebViewClient(new WebViewClient() {
                 @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                     if (!request.isForMainFrame()) return false;
-                    Uri uri = request.getUrl();
-                    return !"https".equalsIgnoreCase(uri.getScheme())
-                            || !("www.nowtv.com.tr".equalsIgnoreCase(uri.getHost())
-                            || "nowtv.com.tr".equalsIgnoreCase(uri.getHost()));
+                    return !isAllowedNowPage(request.getUrl());
+                }
+                @SuppressWarnings("deprecation")
+                @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                    return !isAllowedNowPage(Uri.parse(url));
+                }
+                @RequiresApi(26)
+                @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    if (view == nowWeb) {
+                        closeNowWeb();
+                        if (!hostPaused && isNowChannel()) scheduleReconnect();
+                    } else {
+                        view.destroy();
+                    }
+                    return true;
                 }
                 @Override public void onPageFinished(WebView view, String url) {
                     if (view == nowWeb && isNowChannel()) {
@@ -385,6 +399,12 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean isAllowedNowPage(Uri uri) {
+        return "https".equalsIgnoreCase(uri.getScheme())
+                && ("www.nowtv.com.tr".equalsIgnoreCase(uri.getHost())
+                || "nowtv.com.tr".equalsIgnoreCase(uri.getHost()));
+    }
+
     private void recoverFromNowWebError(WebView view) {
         handler.post(() -> {
             if (view != nowWeb || !isNowChannel() || hostPaused) return;
@@ -413,8 +433,12 @@ public final class MainActivity extends AppCompatActivity {
         closeNowFullscreen();
         nowWeb = null;
         root.removeView(web);
-        web.stopLoading();
-        web.onPause();
+        try {
+            web.stopLoading();
+            web.onPause();
+        } catch (RuntimeException ignored) {
+            // The renderer may already be gone.
+        }
         web.destroy();
         playerView.setVisibility(View.VISIBLE);
     }
