@@ -52,7 +52,8 @@ public final class MainActivity extends AppCompatActivity {
     private static final String PREFS = "anne_tv";
     private static final String KEY_LAST_ID = "last_channel_id";
     private static final long ADMIN_HOLD_MS = 4000L;
-    private static final String NOW_OFFICIAL_PAGE = "https://www.nowtv.com.tr/canli-yayin";
+    private static final String NOW_PRIMARY_PAGE = "https://canlitv.com/now-tv-canli-yayin";
+    private static final long NOW_PAGE_TIMEOUT_MS = 30000L;
     private static final String DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 9; SmartTV) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -75,7 +76,6 @@ public final class MainActivity extends AppCompatActivity {
     private WebView nowWeb;
     private View nowFullscreen;
     private WebChromeClient.CustomViewCallback nowFullscreenCallback;
-    private boolean nowWebAttempted;
     private boolean resumeNowWeb;
 
     private int currentIndex = 0;
@@ -89,6 +89,10 @@ public final class MainActivity extends AppCompatActivity {
     private final Runnable commitDigits = this::switchFromDigits;
     private final Runnable reconnectRunnable = this::restartCurrent;
     private final Runnable nowBufferTimeout = this::recoverNowIfBuffering;
+    private final Runnable nowPageTimeout = () -> {
+        WebView web = nowWeb;
+        if (web != null) recoverFromNowWebError(web);
+    };
     private final Runnable openAdminRunnable = () -> {
         adminLongPressTriggered = true;
         handler.removeCallbacks(commitDigits);
@@ -305,8 +309,10 @@ public final class MainActivity extends AppCompatActivity {
                 remember(channels.get(index));
                 currentStreamIndex = 0;
                 reconnectAttempt = 0;
-                nowWebAttempted = true;
-                if (!openNowWeb()) playCurrentStream(true);
+                resumeNowWeb = false;
+                closeNowWeb();
+                playerView.setVisibility(View.VISIBLE);
+                playCurrentStream(false);
             });
             channelRows.addView(webRow, new LinearLayout.LayoutParams(-1, dp(64)));
         }
@@ -354,7 +360,8 @@ public final class MainActivity extends AppCompatActivity {
                     return true;
                 }
                 @Override public void onPageFinished(WebView view, String url) {
-                    if (view == nowWeb && isNowChannel()) {
+                    if (view == nowWeb && isNowChannel() && isAllowedNowPage(Uri.parse(url))) {
+                        handler.removeCallbacks(nowPageTimeout);
                         hideCenterMessage();
                         showBanner(channels.get(currentIndex), getString(R.string.now_web_status));
                     }
@@ -388,7 +395,9 @@ public final class MainActivity extends AppCompatActivity {
             player.clearMediaItems();
             playerView.setVisibility(View.INVISIBLE);
             showCenterMessage(getString(R.string.now_web_loading));
-            web.loadUrl(NOW_OFFICIAL_PAGE);
+            handler.removeCallbacks(nowPageTimeout);
+            handler.postDelayed(nowPageTimeout, NOW_PAGE_TIMEOUT_MS);
+            web.loadUrl(NOW_PRIMARY_PAGE);
             web.requestFocus();
             Toast.makeText(this, R.string.now_web_controls, Toast.LENGTH_LONG).show();
             return true;
@@ -401,8 +410,8 @@ public final class MainActivity extends AppCompatActivity {
 
     private boolean isAllowedNowPage(Uri uri) {
         return "https".equalsIgnoreCase(uri.getScheme())
-                && ("www.nowtv.com.tr".equalsIgnoreCase(uri.getHost())
-                || "nowtv.com.tr".equalsIgnoreCase(uri.getHost()));
+                && ("www.canlitv.com".equalsIgnoreCase(uri.getHost())
+                || "canlitv.com".equalsIgnoreCase(uri.getHost()));
     }
 
     private void recoverFromNowWebError(WebView view) {
@@ -428,6 +437,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void closeNowWeb() {
+        handler.removeCallbacks(nowPageTimeout);
         WebView web = nowWeb;
         if (web == null) return;
         closeNowFullscreen();
@@ -452,7 +462,6 @@ public final class MainActivity extends AppCompatActivity {
     private void playCurrent() {
         closeNowWeb();
         resumeNowWeb = false;
-        nowWebAttempted = false;
         handler.removeCallbacks(nowBufferTimeout);
         if (channels.isEmpty()) return;
         Channel c = channels.get(currentIndex);
@@ -461,6 +470,8 @@ public final class MainActivity extends AppCompatActivity {
         reconnectAttempt = 0;
         currentStreamIndex = 0;
         showBanner(c, getString(R.string.loading));
+
+        if (isNowChannel() && !hostPaused && openNowWeb()) return;
 
         if (!c.hasStreams()) {
             player.stop();
@@ -527,10 +538,6 @@ public final class MainActivity extends AppCompatActivity {
 
     private void restartCurrent() {
         if (channels.isEmpty() || (isNowChannel() && hostPaused) || nowWeb != null) return;
-        if (isNowChannel() && !nowWebAttempted) {
-            nowWebAttempted = true;
-            if (openNowWeb()) return;
-        }
         Channel c = channels.get(currentIndex);
         if (!c.hasStreams()) return;
         currentStreamIndex = 0;
@@ -686,7 +693,7 @@ public final class MainActivity extends AppCompatActivity {
         hideSystemUi();
         if (updateChecker != null) updateChecker.onHostResume();
         hostPaused = false;
-        if (resumeNowWeb && isNowChannel()) {
+        if (isNowChannel() && (resumeNowWeb || (nowWeb == null && player.getCurrentMediaItem() == null))) {
             resumeNowWeb = false;
             if (openNowWeb()) return;
             restartCurrent();
