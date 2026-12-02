@@ -409,7 +409,9 @@ public final class MainActivity extends AppCompatActivity {
         if (channels.isEmpty() || (isNowChannel() && (hostPaused || nowAccessDenied))) return;
         Channel c = channels.get(currentIndex);
         if (!c.hasStreams()) return;
-        currentStreamIndex = 0;
+        currentStreamIndex = isNowChannel()
+                ? (currentStreamIndex + 1) % c.streamUrls.size()
+                : 0;
         playCurrentStream(true);
     }
 
