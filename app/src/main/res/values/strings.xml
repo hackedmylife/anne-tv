@@ -37,4 +37,9 @@
     <string name="admin_autostart_enabled_toast">Otomatik açılış etkin.</string>
     <string name="admin_autostart_disabled_toast">Otomatik açılış kapatıldı.</string>
     <string name="admin_settings_unavailable">Onvo yazılımı bu ayrıntılı Android ayar ekranını gizlemiş veya erişimi engellemiş.</string>
+    <string name="now_web_source">NOW · Resmî web yayını (yedek)</string>
+    <string name="now_web_loading">NOW resmî yayını açılıyor…</string>
+    <string name="now_web_status">Resmî web yayını</string>
+    <string name="now_web_unavailable">Resmî web yayını açılamadı. Normal kaynak yeniden deneniyor.</string>
+    <string name="now_web_controls">Web yayını: OK ve yön tuşları oynatıcıyı kontrol eder. Geri veya Menü: kanal listesi.</string>
 </resources>
