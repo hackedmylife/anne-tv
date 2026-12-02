@@ -65,11 +65,13 @@ public final class MainActivity extends AppCompatActivity {
     private int currentStreamIndex = 0;
     private int reconnectAttempt = 0;
     private boolean panelVisible = false;
+    private boolean hostPaused = false;
     private boolean adminLongPressTriggered = false;
 
     private final Runnable hideBanner = () -> banner.setVisibility(View.GONE);
     private final Runnable commitDigits = this::switchFromDigits;
     private final Runnable reconnectRunnable = this::restartCurrent;
+    private final Runnable nowBufferTimeout = this::recoverNowIfBuffering;
     private final Runnable openAdminRunnable = () -> {
         adminLongPressTriggered = true;
         handler.removeCallbacks(commitDigits);
@@ -172,17 +174,24 @@ public final class MainActivity extends AppCompatActivity {
         playerView.setPlayer(player);
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
+                handler.removeCallbacks(nowBufferTimeout);
+                if (isNowChannel() && state == Player.STATE_ENDED) {
+                    if (!hostPaused) scheduleReconnect();
+                    return;
+                }
                 if (state == Player.STATE_READY && player.getPlayWhenReady()) {
                     reconnectAttempt = 0;
                     hideCenterMessage();
                     if (!channels.isEmpty()) showBanner(channels.get(currentIndex), getString(R.string.live));
                 } else if (state == Player.STATE_BUFFERING) {
                     if (!channels.isEmpty()) showBanner(channels.get(currentIndex), getString(R.string.loading));
+                    if (isNowChannel() && !hostPaused) handler.postDelayed(nowBufferTimeout, 35000L);
                 }
             }
 
             @Override public void onPlayerError(@NonNull PlaybackException error) {
-                tryFallbackOrReconnect();
+                handler.removeCallbacks(nowBufferTimeout);
+                if (!isNowChannel() || !hostPaused) tryFallbackOrReconnect();
             }
         });
     }
@@ -255,7 +264,18 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean isNowChannel() {
+        return !channels.isEmpty() && "now".equals(channels.get(currentIndex).id);
+    }
+
+    private void recoverNowIfBuffering() {
+        if (hostPaused || !isNowChannel() || player == null
+                || player.getPlaybackState() != Player.STATE_BUFFERING) return;
+        scheduleReconnect();
+    }
+
     private void playCurrent() {
+        handler.removeCallbacks(nowBufferTimeout);
         if (channels.isEmpty()) return;
         Channel c = channels.get(currentIndex);
         remember(c);
@@ -307,6 +327,10 @@ public final class MainActivity extends AppCompatActivity {
         player.setMediaSource(mediaSource);
         player.prepare();
         player.play();
+        if (isNowChannel() && !hostPaused && player.getPlaybackState() == Player.STATE_BUFFERING) {
+            handler.removeCallbacks(nowBufferTimeout);
+            handler.postDelayed(nowBufferTimeout, 35000L);
+        }
     }
 
     private void tryFallbackOrReconnect() {
@@ -324,7 +348,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void restartCurrent() {
-        if (channels.isEmpty()) return;
+        if (channels.isEmpty() || (isNowChannel() && hostPaused)) return;
         Channel c = channels.get(currentIndex);
         if (!c.hasStreams()) return;
         currentStreamIndex = 0;
@@ -466,12 +490,26 @@ public final class MainActivity extends AppCompatActivity {
         super.onResume();
         hideSystemUi();
         if (updateChecker != null) updateChecker.onHostResume();
-        if (player != null && player.getCurrentMediaItem() != null) player.play();
+        hostPaused = false;
+        if (player != null && player.getCurrentMediaItem() != null) {
+            player.play();
+            if (isNowChannel()) {
+                int state = player.getPlaybackState();
+                if (state == Player.STATE_ENDED || state == Player.STATE_IDLE) scheduleReconnect();
+                else if (state == Player.STATE_BUFFERING) {
+                    handler.removeCallbacks(nowBufferTimeout);
+                    handler.postDelayed(nowBufferTimeout, 35000L);
+                }
+            }
+        }
     }
 
     @Override protected void onPause() {
         super.onPause();
+        hostPaused = true;
         handler.removeCallbacks(openAdminRunnable);
+        handler.removeCallbacks(nowBufferTimeout);
+        if (isNowChannel()) handler.removeCallbacks(reconnectRunnable);
         if (player != null) player.pause();
     }
 
