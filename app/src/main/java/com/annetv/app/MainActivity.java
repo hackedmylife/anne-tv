@@ -1,6 +1,15 @@
 package com.annetv.app;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
+import android.net.Uri;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -41,6 +50,7 @@ public final class MainActivity extends AppCompatActivity {
     private static final String PREFS = "anne_tv";
     private static final String KEY_LAST_ID = "last_channel_id";
     private static final long ADMIN_HOLD_MS = 4000L;
+    private static final String NOW_OFFICIAL_PAGE = "https://www.nowtv.com.tr/canli-yayin";
     private static final String DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 9; SmartTV) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -60,6 +70,11 @@ public final class MainActivity extends AppCompatActivity {
     private LinearLayout channelRows;
     private TextView centerMessage;
     private UpdateChecker updateChecker;
+    private WebView nowWeb;
+    private View nowFullscreen;
+    private WebChromeClient.CustomViewCallback nowFullscreenCallback;
+    private boolean nowWebAttempted;
+    private boolean resumeNowWeb;
 
     private int currentIndex = 0;
     private int currentStreamIndex = 0;
@@ -175,6 +190,7 @@ public final class MainActivity extends AppCompatActivity {
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 handler.removeCallbacks(nowBufferTimeout);
+                if (nowWeb != null) return;
                 if (isNowChannel() && state == Player.STATE_ENDED) {
                     if (!hostPaused) scheduleReconnect();
                     return;
@@ -191,7 +207,7 @@ public final class MainActivity extends AppCompatActivity {
 
             @Override public void onPlayerError(@NonNull PlaybackException error) {
                 handler.removeCallbacks(nowBufferTimeout);
-                if (!isNowChannel() || !hostPaused) tryFallbackOrReconnect();
+                if (nowWeb == null && (!isNowChannel() || !hostPaused)) tryFallbackOrReconnect();
             }
         });
     }
@@ -221,6 +237,7 @@ public final class MainActivity extends AppCompatActivity {
                 || !previous.referer.equals(channels.get(found).referer)
                 || !previous.origin.equals(channels.get(found).origin)
                 || !previous.userAgent.equals(channels.get(found).userAgent));
+        if (isNowChannel() && (nowWeb != null || resumeNowWeb) && found >= 0) return;
         if (player.getCurrentMediaItem() == null || found < 0 || sourceChanged) playCurrent();
     }
 
@@ -262,19 +279,156 @@ public final class MainActivity extends AppCompatActivity {
             });
             channelRows.addView(row, new LinearLayout.LayoutParams(-1, dp(56)));
         }
+        if (indexById("now") >= 0) {
+            TextView webRow = new TextView(this);
+            webRow.setText(R.string.now_web_source);
+            webRow.setTextColor(Color.WHITE);
+            webRow.setTextSize(20);
+            webRow.setGravity(Gravity.CENTER_VERTICAL);
+            webRow.setPadding(dp(14), dp(10), dp(14), dp(10));
+            webRow.setFocusable(true);
+            webRow.setClickable(true);
+            webRow.setOnFocusChangeListener((v, focused) -> {
+                webRow.setBackgroundColor(focused ? Color.WHITE : Color.TRANSPARENT);
+                webRow.setTextColor(focused ? Color.BLACK : Color.WHITE);
+            });
+            webRow.setOnClickListener(v -> {
+                int index = indexById("now");
+                if (index < 0) return;
+                currentIndex = index;
+                hidePanel();
+                handler.removeCallbacks(reconnectRunnable);
+                handler.removeCallbacks(nowBufferTimeout);
+                remember(channels.get(index));
+                currentStreamIndex = 0;
+                reconnectAttempt = 0;
+                nowWebAttempted = true;
+                if (!openNowWeb()) playCurrentStream(true);
+            });
+            channelRows.addView(webRow, new LinearLayout.LayoutParams(-1, dp(64)));
+        }
     }
 
     private boolean isNowChannel() {
         return !channels.isEmpty() && "now".equals(channels.get(currentIndex).id);
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    private boolean openNowWeb() {
+        if (!isNowChannel() || hostPaused) return false;
+        if (nowWeb != null) return true;
+        handler.removeCallbacks(reconnectRunnable);
+        handler.removeCallbacks(nowBufferTimeout);
+        try {
+            WebView web = new WebView(this);
+            nowWeb = web;
+            web.setBackgroundColor(Color.BLACK);
+            web.getSettings().setJavaScriptEnabled(true);
+            web.getSettings().setDomStorageEnabled(true);
+            web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+            web.getSettings().setAllowFileAccess(false);
+            web.getSettings().setAllowContentAccess(false);
+            web.getSettings().setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            web.setFocusable(true);
+            web.setFocusableInTouchMode(true);
+            web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    if (!request.isForMainFrame()) return false;
+                    Uri uri = request.getUrl();
+                    return !"https".equalsIgnoreCase(uri.getScheme())
+                            || !("www.nowtv.com.tr".equalsIgnoreCase(uri.getHost())
+                            || "nowtv.com.tr".equalsIgnoreCase(uri.getHost()));
+                }
+                @Override public void onPageFinished(WebView view, String url) {
+                    if (view == nowWeb && isNowChannel()) {
+                        hideCenterMessage();
+                        showBanner(channels.get(currentIndex), getString(R.string.now_web_status));
+                    }
+                }
+                @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                    if (request.isForMainFrame()) recoverFromNowWebError(view);
+                }
+                @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse error) {
+                    if (request.isForMainFrame()) recoverFromNowWebError(view);
+                }
+            });
+            web.setWebChromeClient(new WebChromeClient() {
+                @Override public void onShowCustomView(View view, CustomViewCallback callback) {
+                    if (nowWeb != web || nowFullscreen != null) {
+                        callback.onCustomViewHidden();
+                        return;
+                    }
+                    nowFullscreen = view;
+                    nowFullscreenCallback = callback;
+                    root.addView(view, 2, new FrameLayout.LayoutParams(-1, -1));
+                    web.setVisibility(View.GONE);
+                    view.setFocusableInTouchMode(true);
+                    view.requestFocus();
+                }
+                @Override public void onHideCustomView() {
+                    if (nowWeb == web) closeNowFullscreen();
+                }
+            });
+            root.addView(web, 1, new FrameLayout.LayoutParams(-1, -1));
+            player.stop();
+            player.clearMediaItems();
+            playerView.setVisibility(View.INVISIBLE);
+            showCenterMessage(getString(R.string.now_web_loading));
+            web.loadUrl(NOW_OFFICIAL_PAGE);
+            web.requestFocus();
+            Toast.makeText(this, R.string.now_web_controls, Toast.LENGTH_LONG).show();
+            return true;
+        } catch (RuntimeException error) {
+            closeNowWeb();
+            Toast.makeText(this, R.string.now_web_unavailable, Toast.LENGTH_LONG).show();
+            return false;
+        }
+    }
+
+    private void recoverFromNowWebError(WebView view) {
+        handler.post(() -> {
+            if (view != nowWeb || !isNowChannel() || hostPaused) return;
+            closeNowWeb();
+            Toast.makeText(this, R.string.now_web_unavailable, Toast.LENGTH_LONG).show();
+            scheduleReconnect();
+        });
+    }
+
+    private void closeNowFullscreen() {
+        View fullscreen = nowFullscreen;
+        WebChromeClient.CustomViewCallback callback = nowFullscreenCallback;
+        nowFullscreen = null;
+        nowFullscreenCallback = null;
+        if (fullscreen != null) root.removeView(fullscreen);
+        if (nowWeb != null) {
+            nowWeb.setVisibility(View.VISIBLE);
+            nowWeb.requestFocus();
+        }
+        if (callback != null) callback.onCustomViewHidden();
+    }
+
+    private void closeNowWeb() {
+        WebView web = nowWeb;
+        if (web == null) return;
+        closeNowFullscreen();
+        nowWeb = null;
+        root.removeView(web);
+        web.stopLoading();
+        web.onPause();
+        web.destroy();
+        playerView.setVisibility(View.VISIBLE);
+    }
+
     private void recoverNowIfBuffering() {
-        if (hostPaused || !isNowChannel() || player == null
+        if (hostPaused || nowWeb != null || !isNowChannel() || player == null
                 || player.getPlaybackState() != Player.STATE_BUFFERING) return;
         scheduleReconnect();
     }
 
     private void playCurrent() {
+        closeNowWeb();
+        resumeNowWeb = false;
+        nowWebAttempted = false;
         handler.removeCallbacks(nowBufferTimeout);
         if (channels.isEmpty()) return;
         Channel c = channels.get(currentIndex);
@@ -348,7 +502,11 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void restartCurrent() {
-        if (channels.isEmpty() || (isNowChannel() && hostPaused)) return;
+        if (channels.isEmpty() || (isNowChannel() && hostPaused) || nowWeb != null) return;
+        if (isNowChannel() && !nowWebAttempted) {
+            nowWebAttempted = true;
+            if (openNowWeb()) return;
+        }
         Channel c = channels.get(currentIndex);
         if (!c.hasStreams()) return;
         currentStreamIndex = 0;
@@ -395,7 +553,9 @@ public final class MainActivity extends AppCompatActivity {
     private void hidePanel() {
         panelVisible = false;
         channelPanel.setVisibility(View.GONE);
-        root.requestFocus();
+        if (nowFullscreen != null) nowFullscreen.requestFocus();
+        else if (nowWeb != null) nowWeb.requestFocus();
+        else root.requestFocus();
     }
 
     private void appendDigit(int digit) {
@@ -471,6 +631,17 @@ public final class MainActivity extends AppCompatActivity {
             return super.dispatchKeyEvent(event);
         }
 
+        if (nowWeb != null) {
+            if (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_MENU) {
+                if (nowFullscreen != null) closeNowFullscreen();
+                showPanel();
+                return true;
+            }
+            if (k == KeyEvent.KEYCODE_CHANNEL_UP) { next(1); return true; }
+            if (k == KeyEvent.KEYCODE_CHANNEL_DOWN) { next(-1); return true; }
+            if (k < KeyEvent.KEYCODE_1 || k > KeyEvent.KEYCODE_9) return super.dispatchKeyEvent(event);
+        }
+
         if (k == KeyEvent.KEYCODE_CHANNEL_UP || k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_RIGHT) {
             next(1); return true;
         }
@@ -491,6 +662,12 @@ public final class MainActivity extends AppCompatActivity {
         hideSystemUi();
         if (updateChecker != null) updateChecker.onHostResume();
         hostPaused = false;
+        if (resumeNowWeb && isNowChannel()) {
+            resumeNowWeb = false;
+            if (openNowWeb()) return;
+            restartCurrent();
+            return;
+        }
         if (player != null && player.getCurrentMediaItem() != null) {
             player.play();
             if (isNowChannel()) {
@@ -510,11 +687,14 @@ public final class MainActivity extends AppCompatActivity {
         handler.removeCallbacks(openAdminRunnable);
         handler.removeCallbacks(nowBufferTimeout);
         if (isNowChannel()) handler.removeCallbacks(reconnectRunnable);
+        resumeNowWeb = nowWeb != null;
+        closeNowWeb();
         if (player != null) player.pause();
     }
 
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        closeNowWeb();
         if (player != null) player.release();
         super.onDestroy();
     }
