@@ -117,11 +117,20 @@ public final class AdminActivity extends AppCompatActivity {
         boolean isHome = isAnneTvDefaultHome();
         boolean canInstall = canRequestPackageInstalls();
 
+        SharedPreferences diagnostic = getSharedPreferences(MainActivity.NOW_DIAGNOSTICS, Context.MODE_PRIVATE);
+        String issue = diagnostic.getString("last_issue", "Henüz kayıt yok");
+        String size = diagnostic.getString("video_size", "Henüz ölçülmedi");
+        long time = diagnostic.getLong("last_issue_time", 0);
+        String when = time > 0 ? android.text.format.DateFormat.format("dd.MM.yyyy HH:mm:ss", time).toString() : "-";
+
         status.setText(getString(
                 R.string.admin_status,
                 autoStart ? getString(R.string.admin_enabled) : getString(R.string.admin_disabled),
                 isHome ? getString(R.string.admin_home_anne_tv) : getString(R.string.admin_home_other),
-                canInstall ? getString(R.string.admin_permission_granted) : getString(R.string.admin_permission_not_granted)));
+                canInstall ? getString(R.string.admin_permission_granted) : getString(R.string.admin_permission_not_granted))
+                + "\n\nNOW son görüntü: " + size
+                + "\nNOW son sorun: " + issue
+                + "\nKayıt zamanı: " + when);
 
         autoStartAction.setText(autoStart
                 ? getString(R.string.admin_disable_autostart)
